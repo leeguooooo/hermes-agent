@@ -80,6 +80,30 @@ def test_send_reply_to_degrades_silently_without_replyto():
     assert "replyTo" not in payload
 
 
+def test_send_includes_mention_targets_from_metadata():
+    adapter = _make_adapter()
+
+    resp = MagicMock(status=200)
+    resp.json = AsyncMock(return_value={"success": True, "messageId": "msg-mention"})
+    adapter._http_session.post = MagicMock(return_value=_AsyncCM(resp))
+
+    result = asyncio.run(
+        adapter.send(
+            "group123@chatroom",
+            "@Alice your link is ready",
+            metadata={"mentions": ["wxid_alice", " ", "wxid_bob"]},
+        )
+    )
+
+    assert result.success is True
+    payload = adapter._http_session.post.call_args.kwargs["json"]
+    assert payload == {
+        "chatId": "group123@chatroom",
+        "message": "@Alice your link is ready",
+        "mentions": ["wxid_alice", "wxid_bob"],
+    }
+
+
 def test_health_poll_marks_connected_then_degraded():
     adapter = _make_adapter()
 
@@ -272,8 +296,67 @@ def test_build_event_keeps_group_message_when_bot_is_mentioned():
     event = adapter._build_message_event(data)
 
     assert event is not None
-    assert event.text == "@bot help"
+    assert event.text == "help"
     assert event.source.chat_type == "group"
+
+
+def test_build_event_strips_wechat_mention_prefix_with_spaced_display_name():
+    adapter = _make_adapter(self_wxid="wxid_bot")
+    data = _make_inbound(
+        senderId="wxid_user1",
+        isGroup=True,
+        mentionedIds=["wxid_bot"],
+        isMentioned=True,
+        body="@示例 助手\u2005今天的测试通过了吗",
+    )
+
+    event = adapter._build_message_event(data)
+
+    assert event is not None
+    assert event.text == "今天的测试通过了吗"
+    assert event.raw_message["body"] == "@示例 助手\u2005今天的测试通过了吗"
+
+
+def test_build_event_uses_bridge_authoritative_is_mentioned_flag():
+    adapter = _make_adapter(self_wxid="wxid_bot")
+    data = _make_inbound(
+        senderId="wxid_user1",
+        isGroup=True,
+        mentionedIds=[],
+        isMentioned=True,
+        body="@bot help",
+    )
+
+    event = adapter._build_message_event(data)
+
+    assert event is not None
+    assert event.text == "help"
+
+
+@pytest.mark.parametrize(("mentioned_ids", "body"), [
+    (["wxid_other", "wxid_bot"], "@Alice\u2005 see the reply"),
+    (["wxid_other"], "@Alice help"),
+    ([], "@Alice\u2005 @Bot\u2005 can you help Alice?"),
+    ([], "@Alice\u2005麻烦@Bot 帮忙"),
+])
+def test_build_event_preserves_ambiguous_group_mention(mentioned_ids, body):
+    adapter = _make_adapter(self_wxid="wxid_bot")
+    data = _make_inbound(isGroup=True, mentionedIds=mentioned_ids, isMentioned=True, body=body)
+
+    event = adapter._build_message_event(data)
+
+    assert event is not None
+    assert event.text == body
+
+
+def test_build_event_strips_single_mention_before_email_address():
+    adapter = _make_adapter(self_wxid="wxid_bot")
+    data = _make_inbound(isGroup=True, isMentioned=True, body="@Bot email me at alice@example.org")
+
+    event = adapter._build_message_event(data)
+
+    assert event is not None
+    assert event.text == "email me at alice@example.org"
 
 
 def test_build_event_keeps_dm_unconditionally():

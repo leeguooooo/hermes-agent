@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -28,6 +29,47 @@ SEND_RETRYABLE_STATUSES = {503}
 HTTP_CONNECT_TIMEOUT = 10.0
 HTTP_READ_TIMEOUT = 30.0
 SSE_READ_TIMEOUT = 75.0
+
+_WECHAT_SPECIAL_MENTION_PREFIX_RE = re.compile(r"^@[^\r\n@]+?[\u2002-\u200a\u205f\u3000]+")
+_SIMPLE_MENTION_PREFIX_RE = re.compile(r"^@[^@\s\r\n]+[ \t]+")
+_OTHER_MENTION_RE = re.compile(r"(?<=[^A-Za-z0-9._%+\-])@(?=\S)")
+
+
+def _normalize_mentions(value: Any) -> list[str]:
+    """Return non-empty mention wxids from bridge/tool metadata."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = value.split(",")
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = value
+    else:
+        return []
+
+    mentions: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        mention = str(item or "").strip()
+        if not mention or mention in seen:
+            continue
+        seen.add(mention)
+        mentions.append(mention)
+    return mentions
+
+
+def _strip_leading_group_mention(text: str, mentioned_ids: set[str], self_wxid: Optional[str]) -> str:
+    """Remove a lone bot mention. The bridge doesn't map displayed names to IDs."""
+    if len(mentioned_ids) > 1 or (mentioned_ids and self_wxid and self_wxid not in mentioned_ids):
+        return text
+
+    stripped = text.lstrip()
+    if not stripped.startswith("@") or _OTHER_MENTION_RE.search(stripped):
+        return text
+
+    # WeChat often terminates mention pills with U+2005-like Unicode
+    # spacing, while display names themselves may contain normal spaces.
+    prefix = _WECHAT_SPECIAL_MENTION_PREFIX_RE.match(stripped) or _SIMPLE_MENTION_PREFIX_RE.match(stripped)
+    return stripped[prefix.end():].lstrip() if prefix else text
 
 
 def check_wechat_requirements() -> bool:
@@ -66,8 +108,8 @@ class WeChatAdapter(BasePlatformAdapter):
         # Group gating: WeChat allowlists are scoped to the operator's wxid,
         # so a whitelisted user posting unrelated chatter in a large group
         # would otherwise wake the agent on every message. Treat group
-        # inbound as relevant only when the operator is explicitly @-tagged
-        # (`mentionedIds` contains `self_wxid`). DMs always bypass this gate.
+        # inbound as relevant only when the bridge marks it as a mention
+        # or `mentionedIds` contains `self_wxid`. DMs always bypass this gate.
         # Disable by exporting WECHAT_REQUIRE_GROUP_MENTION=0.
         self._self_wxid = (
             str(extra.get("self_wxid") or os.getenv("WECHAT_SELF_WXID", "")).strip()
@@ -172,18 +214,20 @@ class WeChatAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         """Send a text message to the bridge."""
-        del metadata
         if not self._running or not self._http_session:
             return SendResult(success=False, error="Not connected")
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
 
+        mentions = _normalize_mentions((metadata or {}).get("mentions"))
         last_message_id = None
-        for chunk in self.truncate_message(content, self.MAX_MESSAGE_LENGTH):
+        for index, chunk in enumerate(self.truncate_message(content, self.MAX_MESSAGE_LENGTH)):
             payload = {
                 "chatId": chat_id,
                 "message": chunk,
             }
+            if mentions and index == 0:
+                payload["mentions"] = mentions
             status, data = await self._request_json(
                 "POST",
                 "/send",
@@ -475,13 +519,16 @@ class WeChatAdapter(BasePlatformAdapter):
 
         is_group = bool(data.get("isGroup"))
         chat_type = "group" if is_group else "dm"
+        mentioned_ids = {
+            str(mid).strip()
+            for mid in (data.get("mentionedIds") or [])
+            if str(mid).strip()
+        }
+        is_mentioned = bool(data.get("isMentioned")) or (
+            bool(self._self_wxid) and self._self_wxid in mentioned_ids
+        )
         if is_group and self._require_mention_in_groups and self._self_wxid:
-            mentioned_ids = {
-                str(mid).strip()
-                for mid in (data.get("mentionedIds") or [])
-                if str(mid).strip()
-            }
-            if self._self_wxid not in mentioned_ids:
+            if not is_mentioned:
                 logger.debug(
                     "[%s] skip group msg (no @%s): chat=%s sender=%s body=%r",
                     self.name, self._self_wxid, chat_id, sender_id,
@@ -496,8 +543,12 @@ class WeChatAdapter(BasePlatformAdapter):
             user_name=data.get("senderName"),
         )
 
+        body = str(data.get("body") or "")
+        if is_group and is_mentioned:
+            body = _strip_leading_group_mention(body, mentioned_ids, self._self_wxid)
+
         return MessageEvent(
-            text=str(data.get("body") or ""),
+            text=body,
             message_type=message_type,
             source=source,
             raw_message=data,
@@ -525,7 +576,8 @@ class WeChatAdapter(BasePlatformAdapter):
         backoff = 1.0
         request_fn = getattr(self._http_session, method.lower(), None)
         if request_fn is None:
-            request_fn = lambda request_url, **kwargs: self._http_session.request(method, request_url, **kwargs)
+            def request_fn(request_url: str, **kwargs: Any) -> Any:
+                return self._http_session.request(method, request_url, **kwargs)
 
         while True:
             request_kwargs = {

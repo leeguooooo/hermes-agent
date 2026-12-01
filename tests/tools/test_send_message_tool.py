@@ -610,6 +610,50 @@ class TestSendToPlatformWhatsapp:
         async_mock.assert_awaited_once_with({"bridge_port": 3000}, chat_id, "hello from hermes")
 
 
+class TestSendToPlatformWeChat:
+    def test_long_message_mentions_only_on_first_chunk(self):
+        from gateway.platforms.wechat import WeChatAdapter
+
+        chat_id = "group123@chatroom"
+        message = "x" * (WeChatAdapter.MAX_MESSAGE_LENGTH + 1)
+        mentions = ["wxid_alice"]
+        send = AsyncMock(return_value={"success": True})
+
+        with patch("tools.send_message_tool._send_wechat", send):
+            result = asyncio.run(_send_to_platform(
+                Platform.WECHAT, SimpleNamespace(extra={}), chat_id, message, mentions=mentions,
+            ))
+
+        assert result["success"]
+        chunks = WeChatAdapter.truncate_message(message, WeChatAdapter.MAX_MESSAGE_LENGTH)
+        assert len(chunks) == 2
+        assert [call.args for call in send.await_args_list] == [({}, chat_id, chunk) for chunk in chunks]
+        assert [call.kwargs["mentions"] for call in send.await_args_list] == [mentions, []]
+
+    def test_wechat_mentions_are_forwarded_to_bridge_sender(self):
+        chat_id = "group123@chatroom"
+        async_mock = AsyncMock(return_value={"success": True, "platform": "wechat", "chat_id": chat_id, "message_id": "msg-1"})
+
+        with patch("tools.send_message_tool._send_wechat", async_mock):
+            result = asyncio.run(
+                _send_to_platform(
+                    Platform.WECHAT,
+                    SimpleNamespace(enabled=True, token=None, extra={"bridge_port": 18400}),
+                    chat_id,
+                    "@Alice your link is ready",
+                    mentions=["wxid_alice", "", "wxid_bob"],
+                )
+            )
+
+        assert result["success"] is True
+        async_mock.assert_awaited_once_with(
+            {"bridge_port": 18400},
+            chat_id,
+            "@Alice your link is ready",
+            mentions=["wxid_alice", "wxid_bob"],
+        )
+
+
 class TestSendTelegramHtmlDetection:
     """Verify that messages containing HTML tags are sent with parse_mode=HTML
     and that plain / markdown messages use MarkdownV2."""

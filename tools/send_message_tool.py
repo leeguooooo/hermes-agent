@@ -134,6 +134,11 @@ SEND_MESSAGE_SCHEMA = {
             "message": {
                 "type": "string",
                 "description": "The message text to send. To send an image or file, include MEDIA:<local_path> (e.g. 'MEDIA:/tmp/hermes/cache/img_xxx.jpg') in the message — the platform will deliver it as a native media attachment."
+            },
+            "mentions": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional platform user IDs to mention. Currently only used for WeChat group sends when the bridge supports real outbound @ mentions."
             }
         },
         "required": []
@@ -164,6 +169,7 @@ def _handle_send(args):
     """Send a message to a platform target."""
     target = args.get("target", "")
     message = args.get("message", "")
+    mentions = _normalize_mentions(args.get("mentions"))
     if not target or not message:
         return tool_error("Both 'target' and 'message' are required when action='send'")
 
@@ -289,14 +295,19 @@ def _handle_send(args):
 
     try:
         from model_tools import _run_async
+        send_kwargs = {
+            "thread_id": thread_id,
+            "media_files": media_files,
+        }
+        if platform_name == "wechat" and mentions:
+            send_kwargs["mentions"] = mentions
         result = _run_async(
             _send_to_platform(
                 platform,
                 pconfig,
                 chat_id,
                 cleaned_message,
-                thread_id=thread_id,
-                media_files=media_files,
+                **send_kwargs,
             )
         )
         if used_home_channel and isinstance(result, dict) and result.get("success"):
@@ -440,7 +451,29 @@ def _maybe_skip_cron_duplicate_send(platform_name: str, chat_id: str, thread_id:
     }
 
 
-async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None):
+def _normalize_mentions(value) -> list[str]:
+    """Return non-empty, de-duplicated mention IDs from tool input."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = value.split(",")
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = value
+    else:
+        return []
+
+    mentions: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        mention = str(item or "").strip()
+        if not mention or mention in seen:
+            continue
+        seen.add(mention)
+        mentions.append(mention)
+    return mentions
+
+
+async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None, mentions=None):
     """Route a message to the appropriate platform sender.
 
     Long messages are automatically chunked to fit within platform limits
@@ -451,6 +484,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     from gateway.platforms.base import BasePlatformAdapter, utf16_len
     from gateway.platforms.discord import DiscordAdapter
     from gateway.platforms.slack import SlackAdapter
+    from gateway.platforms.wechat import WeChatAdapter
 
     # Telegram adapter import is optional (requires python-telegram-bot)
     try:
@@ -467,6 +501,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
         _feishu_available = False
 
     media_files = media_files or []
+    mention_targets = _normalize_mentions(mentions)
 
     if platform == Platform.SLACK and message:
         try:
@@ -480,6 +515,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
         Platform.TELEGRAM: TelegramAdapter.MAX_MESSAGE_LENGTH if _telegram_available else 4096,
         Platform.DISCORD: DiscordAdapter.MAX_MESSAGE_LENGTH,
         Platform.SLACK: SlackAdapter.MAX_MESSAGE_LENGTH,
+        Platform.WECHAT: WeChatAdapter.MAX_MESSAGE_LENGTH,
     }
     if _feishu_available:
         _MAX_LENGTHS[Platform.FEISHU] = FeishuAdapter.MAX_MESSAGE_LENGTH
@@ -589,7 +625,12 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
         elif platform == Platform.WHATSAPP:
             result = await _send_whatsapp(pconfig.extra, chat_id, chunk)
         elif platform == Platform.WECHAT:
-            result = await _send_wechat(pconfig.extra, chat_id, chunk)
+            result = await _send_wechat(
+                pconfig.extra,
+                chat_id,
+                chunk,
+                mentions=mention_targets if last_result is None else [],
+            )
         elif platform == Platform.SIGNAL:
             result = await _send_signal(pconfig.extra, chat_id, chunk)
         elif platform == Platform.EMAIL:
@@ -1027,7 +1068,7 @@ async def _send_whatsapp(extra, chat_id, message):
         return _error(f"WhatsApp send failed: {e}")
 
 
-async def _send_wechat(extra, chat_id, message):
+async def _send_wechat(extra, chat_id, message, mentions=None):
     """Send via the local WeChat bridge HTTP API."""
     try:
         import aiohttp
@@ -1040,11 +1081,15 @@ async def _send_wechat(extra, chat_id, message):
         headers = {}
         if bearer:
             headers["Authorization"] = f"Bearer {bearer}"
+        payload = {"chatId": chat_id, "message": message}
+        mention_targets = _normalize_mentions(mentions)
+        if mention_targets:
+            payload["mentions"] = mention_targets
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 f"http://{bridge_host}:{bridge_port}/send",
                 headers=headers,
-                json={"chatId": chat_id, "message": message},
+                json=payload,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 if resp.status == 200:
